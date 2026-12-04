@@ -43,19 +43,46 @@ final class LiveActivityManager {
             name: .backgroundAudioFailed,
             object: nil,
         )
+        StorageReadiness.whenReady { [weak self] in
+            self?.recordCarriedOverActivities()
+        }
         startPushToStartTokenObservation()
         startActivityUpdatesObservation()
 
-        // dropFirst: @Published emits its current value on subscribe; only react to changes.
-        Publishers.Merge(
-            Storage.shared.lowLine.$value.dropFirst().map { _ in () },
-            Storage.shared.highLine.$value.dropFirst().map { _ in () }
+        // Recolor when a line or the unit changes: readings are colored at the unit's
+        // display precision. dropFirst: @Published emits its current value on subscribe;
+        // only react to changes.
+        Publishers.Merge3(
+            Storage.shared.lowLine.$value.dropFirst().map { _ in "thresholds changed" },
+            Storage.shared.highLine.$value.dropFirst().map { _ in "thresholds changed" },
+            Storage.shared.units.$value.dropFirst().map { _ in "units changed" }
         )
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in
-            self?.refreshFromCurrentState(reason: "thresholds changed")
+        .sink { [weak self] reason in
+            self?.refreshFromCurrentState(reason: reason)
         }
         .store(in: &cancellables)
+    }
+
+    /// Remembers the activities that survive into a new build, so that iOS removing
+    /// them after the update is not taken for a user swipe.
+    private func recordCarriedOverActivities() {
+        let build = [
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            BuildDetails.default.buildDateString,
+            BuildDetails.default.commitSha,
+        ].map { $0 ?? "" }.joined(separator: " ")
+        let running = Set(Activity<GlucoseLiveActivityAttributes>.activities.map(\.id))
+        var carriedOver = Set(Storage.shared.laCarriedOverActivityIds.value).intersection(running)
+        if Storage.shared.laLastLaunchBuild.value != build {
+            carriedOver.formUnion(running)
+            Storage.shared.laLastLaunchBuild.value = build
+        }
+        carriedOverActivityIds = carriedOver
+        Storage.shared.laCarriedOverActivityIds.value = carriedOver.sorted()
+        if !carriedOver.isEmpty {
+            LogManager.shared.log(category: .general, message: "[LA] carried over from an earlier build: \(carriedOver.sorted())")
+        }
     }
 
     // MARK: - Push-to-start observation
@@ -486,6 +513,8 @@ final class LiveActivityManager {
     private var currentBindReason = ""
     /// The activity bound when the previous launch ended, read before this launch's first bind.
     private var launchBoundActivityId: String?
+    /// Activities started by an earlier build of the app.
+    private var carriedOverActivityIds: Set<String> = []
     /// Activities ended as orphans; `activityUpdates` may still deliver them.
     private var endedOrphanIDs: Set<String> = []
 
@@ -1481,6 +1510,11 @@ final class LiveActivityManager {
                         //     handleForeground() does NOT re-enter the renewal path on the next
                         //     foreground — the renewal intent is cancelled by the user's choice.
                         //
+                        // (e) iOS removes an app's Live Activities when the app is updated.
+                        //     The removal reaches an activity started by an earlier build,
+                        //     after the new build has launched. Restart right away when the
+                        //     app is visible, otherwise on the next foreground.
+                        //
                         // Gated on `wasCurrentActivity`: the user can only swipe the
                         // foreground LA. A .dismissed for an activity we no longer track is a
                         // stale observer (the activity was ended programmatically and iOS is
@@ -1501,6 +1535,16 @@ final class LiveActivityManager {
                             //     post-410 end whose iOS-side dismissal landed hours later).
                             //     Not a user swipe — no flags to set.
                             LogManager.shared.log(category: .general, message: "[LA] dismissed by stale observer (id=\(activity.id) is not current) — no action")
+                        } else if carriedOverActivityIds.contains(activity.id) {
+                            // (e) Removed by iOS after an app update.
+                            Storage.shared.laRenewalFailed.value = true
+                            Task { @MainActor in
+                                let visible = self.isAppVisibleForLiveActivityStart()
+                                LogManager.shared.log(category: .general, message: "[LA] dismissed by iOS after app update (id=\(activity.id), visible=\(visible)) — restarting \(visible ? "now" : "on next foreground")")
+                                if visible {
+                                    self.performForegroundRestart()
+                                }
+                            }
                         } else {
                             // (c) User decision — cancel renewal intent, block auto-restart.
                             dismissedByUser = true
