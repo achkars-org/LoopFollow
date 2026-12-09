@@ -56,6 +56,7 @@ extension MainViewController {
         if firstGraphLoad { return }
 
         updateBasalScheduleData()
+        updateLoopInsulinActivity()
     }
 
     /// Rebuilds the scheduled basal line (the dotted one) from the loaded profile.
